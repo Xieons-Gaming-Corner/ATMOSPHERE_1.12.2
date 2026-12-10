@@ -10,6 +10,9 @@ concurrency:
   group: sd-package-${{ github.repository }}-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  LIBNX_COMMIT: 846b36ed45ee65afaafc683edc77cb115b58c689
+
 jobs:
   build:
     name: Build SD ZIP and matching fusee
@@ -34,20 +37,50 @@ jobs:
       - name: Prepare build environment
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sd-build-logs"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           apt-get update
-          apt-get install -y --no-install-recommends build-essential python3 python3-lz4 python-is-python3 zip
+          apt-get install -y --no-install-recommends build-essential ca-certificates git python3 python3-lz4 python-is-python3 zip
           python -c 'import lz4.block'
+          test -d "${DEVKITPRO:?}/devkitA64"
+          test -x "${DEVKITARM:?}/bin/arm-none-eabi-gcc"
+
+      - name: Build and install pinned libnx
+        run: |
+          set -euo pipefail
+          dependency="$RUNNER_TEMP/xgc-libnx"
+          git init "$dependency"
+          git -C "$dependency" remote add origin https://github.com/switchbrew/libnx.git
+          git -C "$dependency" fetch --depth 1 origin "$LIBNX_COMMIT"
+          git -C "$dependency" checkout --detach FETCH_HEAD
+          test "$(git -C "$dependency" rev-parse HEAD)" = "$LIBNX_COMMIT"
+          make -C "$dependency" -j"$(nproc)" --output-sync=recurse 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/libnx-build.log"
+          make -C "$dependency" install 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/libnx-install.log"
+          header="$DEVKITPRO/libnx/include/switch/services/fs.h"
+          for symbol in FsStorageForBatchRead fsStorageForBatchReadClose fsStorageForBatchReadRead fsStorageForBatchReadWrite fsStorageForBatchReadFlush fsStorageForBatchReadSetSize fsStorageForBatchReadGetSize; do
+            if ! grep -Fq "$symbol" "$header"; then
+              echo "::error::Installed libnx is missing required API: $symbol"
+              exit 1
+            fi
+          done
+          test -s "$DEVKITPRO/libnx/lib/libnx.a"
+          cat > "$RUNNER_TEMP/check-libnx.c" <<'C'
+          #include <switch.h>
+          void check_batch_storage(FsStorageForBatchRead *storage) {
+              fsStorageForBatchReadClose(storage);
+          }
+          C
+          "$DEVKITPRO/devkitA64/bin/aarch64-none-elf-gcc" -D__SWITCH__ -I"$DEVKITPRO/libnx/include" -fsyntax-only "$RUNNER_TEMP/check-libnx.c"
 
       - name: Build haze prerequisites
         run: |
           set -euo pipefail
-          make -C troposphere/haze -j"$(nproc)"
+          make -C troposphere/haze -j"$(nproc)" --output-sync=recurse 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/haze.log"
 
       - name: Build Atmosphere SD distribution
         run: |
           set -euo pipefail
-          make -j"$(nproc)" dist-no-debug-nx_release
+          make -j"$(nproc)" --output-sync=recurse dist-no-debug-nx_release 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/atmosphere.log"
 
       - name: Verify package and matching payload
         run: |
@@ -97,6 +130,8 @@ jobs:
             printf 'Repository: %s\n' "$GITHUB_REPOSITORY"
             printf 'Ref: %s\n' "$GITHUB_REF"
             printf 'Source commit: %s\n' "$(git rev-parse HEAD)"
+            printf 'libnx commit: %s\n' "$LIBNX_COMMIT"
+            printf 'Build image: devkitpro/devkita64:20260219\n'
             printf 'Workflow run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             printf 'Built UTC: %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
             printf '\nContains the source-tree Atmosphere SD distribution and matching fusee.bin.\n'
@@ -109,6 +144,7 @@ jobs:
             echo 'Download and extract the Actions artifact to obtain the SD distribution ZIP and matching fusee.bin.'
             echo
             printf 'Source commit: `%s`\n' "$(git rev-parse HEAD)"
+            printf 'libnx commit: `%s`\n' "$LIBNX_COMMIT"
             echo
             echo 'Archive integrity, required files, and matching reboot payload were checked.'
             echo 'Hardware boot compatibility has not been tested by this workflow.'
@@ -126,3 +162,12 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
+
+      - name: Upload diagnostic build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: XGC-Atmosphere-SD-logs-run${{ github.run_number }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sd-build-logs/
+          if-no-files-found: warn
+          retention-days: 14
