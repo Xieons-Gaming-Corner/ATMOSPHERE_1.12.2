@@ -1,0 +1,128 @@
+name: Build XGC Atmosphere SD Package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sd-package-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build SD ZIP and matching fusee
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    container:
+      image: devkitpro/devkita64:20260219
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout selected source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare build environment
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential python3 python3-lz4 python-is-python3 zip
+          python -c 'import lz4.block'
+
+      - name: Build haze prerequisites
+        run: |
+          set -euo pipefail
+          make -C troposphere/haze -j"$(nproc)"
+
+      - name: Build Atmosphere SD distribution
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" dist-no-debug-nx_release
+
+      - name: Verify package and matching payload
+        run: |
+          set -euo pipefail
+          release_dir="out/nintendo_nx_arm64_armv8a/release"
+          shopt -s nullglob
+          archives=("$release_dir"/atmosphere-*.zip)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo '::error::Expected exactly one non-debug Atmosphere distribution ZIP.'
+            exit 1
+          fi
+          test -s "${archives[0]}"
+          test -s "$release_dir/fusee.bin"
+          mkdir -p artifact
+          cp "${archives[0]}" "$release_dir/fusee.bin" artifact/
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          archive = next(Path('artifact').glob('atmosphere-*.zip'))
+          required = {
+              'atmosphere/package3',
+              'atmosphere/reboot_payload.bin',
+              'atmosphere/stratosphere.romfs',
+              'switch/daybreak.nro',
+              'switch/haze.nro',
+              'switch/reboot_to_payload.nro',
+          }
+          with ZipFile(archive) as package:
+              bad = package.testzip()
+              if bad is not None:
+                  raise SystemExit(f'Corrupt archive member: {bad}')
+              missing = required - set(package.namelist())
+              if missing:
+                  raise SystemExit(f'Missing distribution files: {sorted(missing)}')
+              for name in required:
+                  if package.getinfo(name).file_size == 0:
+                      raise SystemExit(f'Empty distribution file: {name}')
+              if package.read('atmosphere/reboot_payload.bin') != Path('artifact/fusee.bin').read_bytes():
+                  raise SystemExit('SD reboot payload does not match fusee.bin')
+          PY
+
+      - name: Add checksums and build information
+        run: |
+          set -euo pipefail
+          (cd artifact && sha256sum atmosphere-*.zip fusee.bin > SHA256SUMS.txt)
+          {
+            printf 'Repository: %s\n' "$GITHUB_REPOSITORY"
+            printf 'Ref: %s\n' "$GITHUB_REF"
+            printf 'Source commit: %s\n' "$(git rev-parse HEAD)"
+            printf 'Workflow run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf 'Built UTC: %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            printf '\nContains the source-tree Atmosphere SD distribution and matching fusee.bin.\n'
+            printf 'Does not bundle Hekate, Nintendo firmware, console keys, or additional third-party applications.\n'
+            printf 'Successful packaging does not verify firmware compatibility or hardware operation.\n'
+          } > artifact/BUILD-INFO.txt
+          {
+            echo '## XGC Atmosphere SD package'
+            echo
+            echo 'Download and extract the Actions artifact to obtain the SD distribution ZIP and matching fusee.bin.'
+            echo
+            printf 'Source commit: `%s`\n' "$(git rev-parse HEAD)"
+            echo
+            echo 'Archive integrity, required files, and matching reboot payload were checked.'
+            echo 'Hardware boot compatibility has not been tested by this workflow.'
+            echo
+            echo '```text'
+            cat artifact/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SD package and payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: XGC-Atmosphere-SD-run${{ github.run_number }}-attempt${{ github.run_attempt }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
