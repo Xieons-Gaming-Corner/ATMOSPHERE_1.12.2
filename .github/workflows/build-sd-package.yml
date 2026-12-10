@@ -54,7 +54,7 @@ jobs:
           git -C "$dependency" fetch --depth 1 origin "$LIBNX_COMMIT"
           git -C "$dependency" checkout --detach FETCH_HEAD
           test "$(git -C "$dependency" rev-parse HEAD)" = "$LIBNX_COMMIT"
-          make -C "$dependency" -j"$(nproc)" --output-sync=recurse 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/libnx-build.log"
+          make -C "$dependency" -j"$(nproc)" --output-sync=target 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/libnx-build.log"
           make -C "$dependency" install 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/libnx-install.log"
           header="$DEVKITPRO/libnx/include/switch/services/fs.h"
           for symbol in FsStorageForBatchRead fsStorageForBatchReadClose fsStorageForBatchReadRead fsStorageForBatchReadWrite fsStorageForBatchReadFlush fsStorageForBatchReadSetSize fsStorageForBatchReadGetSize; do
@@ -75,12 +75,12 @@ jobs:
       - name: Build haze prerequisites
         run: |
           set -euo pipefail
-          make -C troposphere/haze -j"$(nproc)" --output-sync=recurse 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/haze.log"
+          make -C troposphere/haze -j"$(nproc)" --output-sync=target 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/haze.log"
 
       - name: Build Atmosphere SD distribution
         run: |
           set -euo pipefail
-          make -j"$(nproc)" --output-sync=recurse dist-no-debug-nx_release 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/atmosphere.log"
+          make -j"$(nproc)" --output-sync=target dist-no-debug-nx_release 2>&1 | tee "$RUNNER_TEMP/sd-build-logs/atmosphere.log"
 
       - name: Verify package and matching payload
         run: |
