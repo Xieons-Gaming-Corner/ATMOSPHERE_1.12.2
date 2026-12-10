@@ -1,0 +1,91 @@
+name: Build XGC fusee
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fusee-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build fusee.bin
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    container:
+      image: devkitpro/devkita64:20260219
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout selected source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare build environment
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential python3 python3-lz4 python-is-python3
+          test -n "${DEVKITARM:-}"
+          test -x "$DEVKITARM/bin/arm-none-eabi-gcc"
+          "$DEVKITARM/bin/arm-none-eabi-gcc" --version
+          python --version
+          python -c 'import lz4.block'
+
+      - name: Build fusee Release payload
+        run: |
+          set -euo pipefail
+          make -C fusee -j"$(nproc)" nx_release
+
+      - name: Verify and package payload
+        run: |
+          set -euo pipefail
+          payload="fusee/out/nintendo_nx_arm_armv4t/release/fusee.bin"
+          if [ ! -s "$payload" ]; then
+            echo "::error::Expected fusee payload was not produced: $payload"
+            exit 1
+          fi
+          mkdir -p artifact
+          cp "$payload" artifact/fusee.bin
+          (cd artifact && sha256sum fusee.bin > fusee.bin.sha256)
+          {
+            printf 'Repository: %s\n' "$GITHUB_REPOSITORY"
+            printf 'Ref: %s\n' "$GITHUB_REF"
+            printf 'Source commit: %s\n' "$(git rev-parse HEAD)"
+            printf 'Workflow run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf 'Built UTC: %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            printf '\nThis package contains the fusee payload only, not a complete Atmosphere SD-card installation.\n'
+          } > artifact/BUILD-INFO.txt
+          {
+            echo '## XGC fusee build'
+            echo
+            echo 'Download the artifact below and extract fusee.bin.'
+            echo
+            printf 'Source commit: `%s`\n' "$(git rev-parse HEAD)"
+            echo
+            echo 'SHA-256:'
+            echo '```text'
+            cat artifact/fusee.bin.sha256
+            echo '```'
+            echo
+            echo 'Build completion does not verify boot compatibility or hardware operation.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload fusee payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: XGC-fusee-run${{ github.run_number }}-attempt${{ github.run_attempt }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 30
